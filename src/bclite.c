@@ -1227,6 +1227,10 @@ bool bluecherry_init_ztp(bluecherry_ztp_bio_handler_t ztp_bio_handler,
     ztp_bio_handler(false, false, (void*)ztp_certBuf);
     ztp_bio_handler(false, true, (void*)ztp_pkeyBuf);
 
+    /* Release the ZTP socket and TLS context, bluecherry_init() sets up its own. */
+    _bluecherry_cleanup_network();
+    _bluecherry_cleanup_ssl();
+
     device_cert = ztp_certBuf;
     device_key = ztp_pkeyBuf;
   }
