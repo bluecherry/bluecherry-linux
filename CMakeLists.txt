@@ -27,6 +27,7 @@ endif()
 
 set(SOURCES
     src/bclite.c
+    src/bclite_tls_openssl.c
 )
 
 option(BC_LOG_ENABLE "Enable BlueCherry logging" ON)

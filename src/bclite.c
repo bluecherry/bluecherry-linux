@@ -21,6 +21,7 @@
  */
 
 #include "bclite.h"
+#include "bclite_tls.h"
 
 #include <stdio.h>
 #include <inttypes.h>
@@ -28,21 +29,6 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netpacket/packet.h>
-#include <openssl/pem.h>
-#include <openssl/bio.h>
-#include <openssl/err.h>
-
-#ifdef BC_LOG_ENABLE
-#define BC_LOGE(fmt, ...) fprintf(stderr, "ERROR [BlueCherry]: " fmt "\n", ##__VA_ARGS__)
-#define BC_LOGW(fmt, ...) fprintf(stderr, "WARN  [BlueCherry]: " fmt "\n", ##__VA_ARGS__)
-#define BC_LOGI(fmt, ...) fprintf(stdout, "INFO  [BlueCherry]: " fmt "\n", ##__VA_ARGS__)
-#define BC_LOGD(fmt, ...) fprintf(stdout, "DEBUG [BlueCherry]: " fmt "\n", ##__VA_ARGS__)
-#else
-#define BC_LOGE(fmt, ...)
-#define BC_LOGW(fmt, ...)
-#define BC_LOGI(fmt, ...)
-#define BC_LOGD(fmt, ...)
-#endif
 
 /**
  * @brief The operational data used by the BlueCherry cloud  connection.
@@ -151,20 +137,7 @@ static void* _bluecherry_sync_task(void* args)
  */
 static int _bluecherry_ssl_read(unsigned char* buf, size_t len)
 {
-  int ret = SSL_read(_bluecherry_opdata.ssl, buf, (int)len);
-  if(ret > 0) {
-    return ret;
-  }
-
-  int err = SSL_get_error(_bluecherry_opdata.ssl, ret);
-  if(err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE ||
-     (err == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))) {
-    DTLSv1_handle_timeout(_bluecherry_opdata.ssl);
-    return 0;
-  }
-
-  BC_LOGE("SSL_read failed (SSL error %d)", err);
-  return -1;
+  return _bluecherry_tls_read(_bluecherry_opdata.tls, buf, len);
 }
 
 /**
@@ -180,27 +153,14 @@ static int _bluecherry_ssl_read(unsigned char* buf, size_t len)
  */
 static int _bluecherry_ssl_write(const unsigned char* buf, size_t len)
 {
-  while(true) {
-    int ret = SSL_write(_bluecherry_opdata.ssl, buf, (int)len);
-    if(ret > 0) {
-      return ret;
-    }
-
-    int err = SSL_get_error(_bluecherry_opdata.ssl, ret);
-    if(err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-      continue;
-    }
-
-    BC_LOGE("SSL_write failed (SSL error %d)", err);
-    return -1;
-  }
+  return _bluecherry_tls_write(_bluecherry_opdata.tls, buf, len);
 }
 
 /**
  * @brief Finalize the CSR generation process.
  *
- * Cleans up OpenSSL objects used during ZTP key and CSR generation. On failure
- * the key and certificate buffers are cleared so they are not inadvertently reused.
+ * On failure the key and certificate buffers are cleared so they are not
+ * inadvertently reused.
  *
  * @param result The result of the CSR generation process.
  *
@@ -208,15 +168,6 @@ static int _bluecherry_ssl_write(const unsigned char* buf, size_t len)
  */
 static bool _ztp_finish_csr_gen(bool result)
 {
-  if(_bluecherry_opdata.devkey) {
-    EVP_PKEY_free(_bluecherry_opdata.devkey);
-    _bluecherry_opdata.devkey = NULL;
-  }
-  if(_bluecherry_opdata.ztp_csr_req) {
-    X509_REQ_free(_bluecherry_opdata.ztp_csr_req);
-    _bluecherry_opdata.ztp_csr_req = NULL;
-  }
-
   if(!result) {
     ztp_pkeyBuf[0] = '\0';
     ztp_certBuf[0] = '\0';
@@ -226,38 +177,16 @@ static bool _ztp_finish_csr_gen(bool result)
 }
 
 /**
- * @brief Cleanup all OpenSSL resources.
+ * @brief Cleanup all TLS resources.
  *
- * Frees the SSL session, SSL context, and all loaded certificate and key objects.
+ * Frees the DTLS session, the TLS context, and all loaded certificate and key objects.
  *
  * @return None.
  */
 static void _bluecherry_cleanup_ssl(void)
 {
-  if(_bluecherry_opdata.ssl) {
-    SSL_free(_bluecherry_opdata.ssl);
-    _bluecherry_opdata.ssl = NULL;
-  }
-  if(_bluecherry_opdata.ssl_ctx) {
-    SSL_CTX_free(_bluecherry_opdata.ssl_ctx);
-    _bluecherry_opdata.ssl_ctx = NULL;
-  }
-  if(_bluecherry_opdata.cacert) {
-    X509_free(_bluecherry_opdata.cacert);
-    _bluecherry_opdata.cacert = NULL;
-  }
-  if(_bluecherry_opdata.devcert) {
-    X509_free(_bluecherry_opdata.devcert);
-    _bluecherry_opdata.devcert = NULL;
-  }
-  if(_bluecherry_opdata.devkey) {
-    EVP_PKEY_free(_bluecherry_opdata.devkey);
-    _bluecherry_opdata.devkey = NULL;
-  }
-  if(_bluecherry_opdata.ztp_csr_req) {
-    X509_REQ_free(_bluecherry_opdata.ztp_csr_req);
-    _bluecherry_opdata.ztp_csr_req = NULL;
-  }
+  _bluecherry_tls_free(_bluecherry_opdata.tls);
+  _bluecherry_opdata.tls = NULL;
 }
 
 /**
@@ -279,8 +208,8 @@ static void _bluecherry_cleanup_network(void)
 /**
  * @brief Cleanup the current DTLS session without touching credentials.
  *
- * Closes the socket and frees the per-connection SSL object. The SSL_CTX and
- * loaded certificates/key are left intact so the next call to
+ * Closes the socket and frees the per-connection DTLS session. The TLS context
+ * and loaded certificates/key are left intact so the next call to
  * _bluecherry_dtls_connect() can reuse them.
  *
  * @return None.
@@ -288,49 +217,30 @@ static void _bluecherry_cleanup_network(void)
 static void _bluecherry_cleanup_session(void)
 {
   _bluecherry_cleanup_network();
-  if(_bluecherry_opdata.ssl) {
-    SSL_free(_bluecherry_opdata.ssl);
-    _bluecherry_opdata.ssl = NULL;
-  }
+  _bluecherry_tls_close(_bluecherry_opdata.tls);
 }
 
 /**
- * @brief Initialise the OpenSSL context for DTLS client operation.
+ * @brief Initialise the TLS context for DTLS client operation.
  *
- * Creates an SSL_CTX with DTLS_client_method(), enables peer certificate
- * verification, and zeros all per-connection handles. OpenSSL seeds its RNG
- * from the OS (/dev/urandom) automatically, so no explicit seeding is needed.
+ * Creates the backend context (DTLS client, peer certificate verification
+ * enabled) and zeros all per-connection handles.
  *
  * @return true if the setup was successful, false otherwise.
  */
 static bool _bluecherry_setup_ssl(void)
 {
-  _bluecherry_opdata.ssl = NULL;
-  _bluecherry_opdata.ssl_ctx = NULL;
-  _bluecherry_opdata.cacert = NULL;
-  _bluecherry_opdata.devcert = NULL;
-  _bluecherry_opdata.devkey = NULL;
-  _bluecherry_opdata.ztp_csr_req = NULL;
   _bluecherry_opdata.sock = -1;
 
-  _bluecherry_opdata.ssl_ctx = SSL_CTX_new(DTLS_client_method());
-  if(!_bluecherry_opdata.ssl_ctx) {
-    BC_LOGE("Could not create SSL context");
-    return false;
-  }
-
-  SSL_CTX_set_verify(_bluecherry_opdata.ssl_ctx, SSL_VERIFY_PEER, NULL);
-  /* BlueCherry server does not include the RFC 5746 renegotiation_info extension.
-   * Allow connecting to it without blocking on "unsafe legacy renegotiation". */
-  SSL_CTX_set_options(_bluecherry_opdata.ssl_ctx, SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION);
-  return true;
+  _bluecherry_opdata.tls = _bluecherry_tls_new();
+  return _bluecherry_opdata.tls != NULL;
 }
 
 /**
- * @brief Load CA and optional device credentials into the SSL context.
+ * @brief Load CA and optional device credentials into the TLS context.
  *
- * Parses a PEM CA chain (may contain multiple certificates) into the SSL_CTX
- * trust store. If devCert and devKey are provided they are also loaded and
+ * Parses a PEM CA chain (may contain multiple certificates) into the trust
+ * store. If devCert and devKey are provided they are also loaded and
  * configured for mutual TLS.
  *
  * @param caCert Pointer to the CA certificate chain in PEM format.
@@ -342,75 +252,15 @@ static bool _bluecherry_setup_ssl(void)
 static bool _bluecherry_configure_credentials(const char* caCert, const char* devCert,
                                               const char* devKey)
 {
-  BIO* bio = BIO_new_mem_buf(caCert, -1);
-  if(!bio) {
-    BC_LOGE("Could not create BIO for CA certificate");
-    return false;
-  }
-
-  X509_STORE* store = SSL_CTX_get_cert_store(_bluecherry_opdata.ssl_ctx);
-  bool loaded = false;
-  X509* cert;
-  while((cert = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
-    X509_STORE_add_cert(store, cert);
-    X509_free(cert);
-    loaded = true;
-  }
-  BIO_free(bio);
-
-  if(!loaded) {
-    BC_LOGE("Could not parse CA certificate chain");
-    return false;
-  }
-
-  if(devCert && devKey) {
-    bio = BIO_new_mem_buf(devCert, -1);
-    if(!bio) {
-      BC_LOGE("Could not create BIO for device certificate");
-      return false;
-    }
-    _bluecherry_opdata.devcert = PEM_read_bio_X509(bio, NULL, NULL, NULL);
-    BIO_free(bio);
-    if(!_bluecherry_opdata.devcert) {
-      BC_LOGE("Could not parse device certificate");
-      return false;
-    }
-
-    bio = BIO_new_mem_buf(devKey, -1);
-    if(!bio) {
-      BC_LOGE("Could not create BIO for device private key");
-      return false;
-    }
-    _bluecherry_opdata.devkey = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
-    BIO_free(bio);
-    if(!_bluecherry_opdata.devkey) {
-      BC_LOGE("Could not parse device private key");
-      return false;
-    }
-
-    if(SSL_CTX_use_certificate(_bluecherry_opdata.ssl_ctx, _bluecherry_opdata.devcert) != 1) {
-      BC_LOGE("Could not load device certificate into SSL context");
-      return false;
-    }
-    if(SSL_CTX_use_PrivateKey(_bluecherry_opdata.ssl_ctx, _bluecherry_opdata.devkey) != 1) {
-      BC_LOGE("Could not load device private key into SSL context");
-      return false;
-    }
-    if(SSL_CTX_check_private_key(_bluecherry_opdata.ssl_ctx) != 1) {
-      BC_LOGE("Device private key does not match certificate");
-      return false;
-    }
-  }
-
-  return true;
+  return _bluecherry_tls_configure_credentials(_bluecherry_opdata.tls, caCert, devCert, devKey);
 }
 
 /**
  * @brief Connect to the BlueCherry DTLS server and perform the TLS handshake.
  *
- * Resolves the hostname, creates a connected UDP socket, wraps it in an OpenSSL
- * DTLS BIO, and drives the handshake loop with DTLS retransmit support. The
- * operational read timeout is set after the handshake completes.
+ * Resolves the hostname, creates a connected UDP socket and lets the TLS
+ * backend drive the handshake with DTLS retransmit support. The operational
+ * read timeout is set after the handshake completes.
  *
  * @param host The hostname of the BlueCherry server.
  * @param port The port of the BlueCherry server (as a string).
@@ -447,67 +297,9 @@ static bool _bluecherry_dtls_connect(const char* host, const char* port)
     goto cleanup;
   }
 
-  _bluecherry_opdata.ssl = SSL_new(_bluecherry_opdata.ssl_ctx);
-  if(!_bluecherry_opdata.ssl) {
-    BC_LOGE("Could not create SSL object");
+  if(!_bluecherry_tls_connect(_bluecherry_opdata.tls, _bluecherry_opdata.sock, res->ai_addr,
+                              host)) {
     goto cleanup;
-  }
-
-  {
-    BIO* bio = BIO_new_dgram(_bluecherry_opdata.sock, BIO_NOCLOSE);
-    if(!bio) {
-      BC_LOGE("Could not create DTLS BIO");
-      goto cleanup;
-    }
-    BIO_ctrl(bio, BIO_CTRL_DGRAM_SET_CONNECTED, 0, res->ai_addr);
-    SSL_set_bio(_bluecherry_opdata.ssl, bio, bio);
-  }
-
-  SSL_set_tlsext_host_name(_bluecherry_opdata.ssl, host);
-  SSL_set1_host(_bluecherry_opdata.ssl, host);
-
-  {
-    /* Short per-recv timeout drives DTLS retransmit during the handshake. */
-    struct timeval hs_tv = { .tv_sec = 1, .tv_usec = 0 };
-    setsockopt(_bluecherry_opdata.sock, SOL_SOCKET, SO_RCVTIMEO, &hs_tv, sizeof(hs_tv));
-
-    time_t start = time(NULL);
-    while(true) {
-      ret = SSL_connect(_bluecherry_opdata.ssl);
-      if(ret == 1) {
-        break;
-      }
-
-      int err = SSL_get_error(_bluecherry_opdata.ssl, ret);
-      if(err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE ||
-         (err == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK))) {
-        if(difftime(time(NULL), start) >= SSL_HANDSHAKE_TIMEOUT_SEC) {
-          BC_LOGE("DTLS handshake timeout");
-          goto cleanup;
-        }
-        DTLSv1_handle_timeout(_bluecherry_opdata.ssl);
-        continue;
-      }
-      BC_LOGE("DTLS handshake failed (SSL error %d)", err);
-#ifdef BC_LOG_ENABLE
-      {
-        unsigned long ssl_err;
-        char ssl_err_buf[256];
-        while((ssl_err = ERR_get_error()) != 0) {
-          ERR_error_string_n(ssl_err, ssl_err_buf, sizeof(ssl_err_buf));
-          BC_LOGE("  %s", ssl_err_buf);
-        }
-      }
-#endif
-      goto cleanup;
-    }
-  }
-
-  {
-    /* Switch to the short operational read timeout used by CoAP RXTX. */
-    struct timeval op_tv = { .tv_sec = 0,
-                             .tv_usec = (suseconds_t)BLUECHERRY_SSL_READ_TIMEOUT * 1000 };
-    setsockopt(_bluecherry_opdata.sock, SOL_SOCKET, SO_RCVTIMEO, &op_tv, sizeof(op_tv));
   }
 
   success = true;
@@ -1250,67 +1042,12 @@ static bool _ztp_generate_key_and_csr(void)
     return false;
   }
 
-  _bluecherry_opdata.devkey = EVP_EC_gen("P-256");
-  if(!_bluecherry_opdata.devkey) {
-    BC_LOGE("Failed to generate EC P-256 key pair");
-    return _ztp_finish_csr_gen(false);
-  }
-
-  {
-    BIO* bio = BIO_new(BIO_s_mem());
-    if(!bio) {
-      return _ztp_finish_csr_gen(false);
-    }
-
-    int ok = PEM_write_bio_PrivateKey(bio, _bluecherry_opdata.devkey, NULL, NULL, 0, NULL, NULL);
-    BUF_MEM* bptr = NULL;
-    BIO_get_mem_ptr(bio, &bptr);
-
-    if(!ok || !bptr || bptr->length >= BLUECHERRY_ZTP_PKEY_BUF_SIZE) {
-      BIO_free(bio);
-      return _ztp_finish_csr_gen(false);
-    }
-    memcpy(ztp_pkeyBuf, bptr->data, bptr->length);
-    ztp_pkeyBuf[bptr->length] = '\0';
-    BIO_free(bio);
-  }
-
-  _bluecherry_opdata.ztp_csr_req = X509_REQ_new();
-  if(!_bluecherry_opdata.ztp_csr_req) {
-    return _ztp_finish_csr_gen(false);
-  }
-
-  X509_NAME* name = X509_REQ_get_subject_name(_bluecherry_opdata.ztp_csr_req);
   snprintf(ztp_subjBuf, BLUECHERRY_ZTP_SUBJ_BUF_SIZE, "%s.%s", bcTypeId, ztp_bcDevId);
-  if(X509_NAME_add_entry_by_txt(name, "C", MBSTRING_ASC, (const unsigned char*)"BE", -1, -1, 0) !=
-         1 ||
-     X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char*)ztp_subjBuf, -1,
-                                -1, 0) != 1) {
+  if(!_bluecherry_tls_gen_key_and_csr(ztp_subjBuf, ztp_pkeyBuf, BLUECHERRY_ZTP_PKEY_BUF_SIZE,
+                                      _bluecherry_opdata.ztp_csr.buffer,
+                                      BLUECHERRY_ZTP_CERT_BUF_SIZE,
+                                      &_bluecherry_opdata.ztp_csr.length)) {
     return _ztp_finish_csr_gen(false);
-  }
-
-  if(X509_REQ_set_pubkey(_bluecherry_opdata.ztp_csr_req, _bluecherry_opdata.devkey) != 1) {
-    return _ztp_finish_csr_gen(false);
-  }
-
-  if(X509_REQ_sign(_bluecherry_opdata.ztp_csr_req, _bluecherry_opdata.devkey, EVP_sha256()) <= 0) {
-    BC_LOGE("Failed to sign CSR");
-    return _ztp_finish_csr_gen(false);
-  }
-
-  {
-    unsigned char* der = NULL;
-    int der_len = i2d_X509_REQ(_bluecherry_opdata.ztp_csr_req, &der);
-    if(der_len <= 0 || der_len > (int)BLUECHERRY_ZTP_CERT_BUF_SIZE) {
-      if(der) {
-        OPENSSL_free(der);
-      }
-      BC_LOGE("Failed to encode CSR to DER");
-      return _ztp_finish_csr_gen(false);
-    }
-    _bluecherry_opdata.ztp_csr.length = (size_t)der_len;
-    memcpy(_bluecherry_opdata.ztp_csr.buffer, der, (size_t)der_len);
-    OPENSSL_free(der);
   }
 
   return _ztp_finish_csr_gen(true);
@@ -1352,36 +1089,8 @@ static bool _ztp_request_signed_certificate(void)
     return false;
   }
 
-  const unsigned char* p = cborBuf;
-  X509* cert = d2i_X509(NULL, &p, (long)decodedSize);
-  if(!cert) {
-    BC_LOGE("Failed to parse DER certificate");
-    return false;
-  }
-
-  BIO* bio = BIO_new(BIO_s_mem());
-  if(!bio || PEM_write_bio_X509(bio, cert) != 1) {
-    BIO_free(bio);
-    X509_free(cert);
-    BC_LOGE("Failed to convert certificate to PEM");
-    return false;
-  }
-
-  BUF_MEM* bptr = NULL;
-  BIO_get_mem_ptr(bio, &bptr);
-  if(!bptr || bptr->length >= BLUECHERRY_ZTP_CERT_BUF_SIZE) {
-    BIO_free(bio);
-    X509_free(cert);
-    BC_LOGE("PEM certificate too large for buffer");
-    return false;
-  }
-
-  memcpy(ztp_certBuf, bptr->data, bptr->length);
-  ztp_certBuf[bptr->length] = '\0';
-
-  BIO_free(bio);
-  X509_free(cert);
-  return true;
+  return _bluecherry_tls_der_cert_to_pem(cborBuf, decodedSize, ztp_certBuf,
+                                         BLUECHERRY_ZTP_CERT_BUF_SIZE);
 }
 
 #pragma endregion
@@ -1429,7 +1138,7 @@ bool bluecherry_init(const char* device_cert, const char* device_key,
   }
 
   if(!_bluecherry_setup_ssl()) {
-    BC_LOGE("Could not setup OpenSSL context");
+    BC_LOGE("Could not setup TLS context");
     goto fail;
   }
   if(!_bluecherry_configure_credentials(BLUECHERRY_CA, device_cert, device_key)) {
@@ -1481,7 +1190,7 @@ bool bluecherry_init_ztp(bluecherry_ztp_bio_handler_t ztp_bio_handler,
     }
 
     if(!_bluecherry_setup_ssl()) {
-      BC_LOGE("(ZTP) Could not setup OpenSSL context");
+      BC_LOGE("(ZTP) Could not setup TLS context");
       goto fail;
     }
     if(!_bluecherry_configure_credentials(BLUECHERRY_CA, NULL, NULL)) {
