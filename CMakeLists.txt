@@ -18,16 +18,38 @@
 cmake_minimum_required(VERSION 3.21)
 project(bluecherry-lite LANGUAGES C)
 
-find_package(OpenSSL REQUIRED)
+set(BCLITE_TLS_BACKEND "openssl" CACHE STRING "TLS/crypto backend: openssl or mbedtls")
+set_property(CACHE BCLITE_TLS_BACKEND PROPERTY STRINGS openssl mbedtls)
+
 find_package(Threads REQUIRED)
 
-if(OPENSSL_FOUND)
+if(BCLITE_TLS_BACKEND STREQUAL "openssl")
+    find_package(OpenSSL REQUIRED)
     message(STATUS "Using OpenSSL ${OPENSSL_VERSION}")
+    set(TLS_SOURCES src/bclite_tls_openssl.c)
+    set(TLS_LIBRARIES OpenSSL::SSL OpenSSL::Crypto)
+elseif(BCLITE_TLS_BACKEND STREQUAL "mbedtls")
+    # mbedTLS 3.6 (e.g. OpenWrt 25.12) built with MBEDTLS_SSL_PROTO_DTLS.
+    find_path(MBEDTLS_INCLUDE_DIR mbedtls/ssl.h REQUIRED)
+    find_library(MBEDTLS_LIBRARY mbedtls REQUIRED)
+    find_library(MBEDX509_LIBRARY mbedx509 REQUIRED)
+    find_library(MBEDCRYPTO_LIBRARY mbedcrypto REQUIRED)
+    file(STRINGS "${MBEDTLS_INCLUDE_DIR}/mbedtls/build_info.h" MBEDTLS_VERSION_LINE
+         REGEX "^#define[ \t]+MBEDTLS_VERSION_STRING[ \t]+\"[0-9.]+\"")
+    string(REGEX REPLACE ".*\"([0-9.]+)\".*" "\\1" MBEDTLS_VERSION "${MBEDTLS_VERSION_LINE}")
+    if(NOT MBEDTLS_VERSION OR MBEDTLS_VERSION VERSION_LESS 3.6)
+        message(FATAL_ERROR "mbedTLS 3.6 or newer is required, found '${MBEDTLS_VERSION}'")
+    endif()
+    message(STATUS "Using mbedTLS ${MBEDTLS_VERSION}")
+    set(TLS_SOURCES src/bclite_tls_mbedtls.c)
+    set(TLS_LIBRARIES ${MBEDTLS_LIBRARY} ${MBEDX509_LIBRARY} ${MBEDCRYPTO_LIBRARY})
+else()
+    message(FATAL_ERROR "Unknown BCLITE_TLS_BACKEND '${BCLITE_TLS_BACKEND}', use openssl or mbedtls")
 endif()
 
 set(SOURCES
     src/bclite.c
-    src/bclite_tls_openssl.c
+    ${TLS_SOURCES}
 )
 
 option(BC_LOG_ENABLE "Enable BlueCherry logging" ON)
@@ -54,7 +76,10 @@ target_include_directories(bluecherry-lite
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/inc
 )
-target_link_libraries(bluecherry-lite OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+if(BCLITE_TLS_BACKEND STREQUAL "mbedtls")
+    target_include_directories(bluecherry-lite PRIVATE ${MBEDTLS_INCLUDE_DIR})
+endif()
+target_link_libraries(bluecherry-lite ${TLS_LIBRARIES} Threads::Threads)
 
 install(TARGETS bluecherry-lite DESTINATION lib)
 
