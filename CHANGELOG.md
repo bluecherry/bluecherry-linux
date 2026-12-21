@@ -10,6 +10,7 @@
 
 ### Bug Fixes
  - The ZTP socket and TLS context are released after provisioning instead of leaking.
+ - The reconnect backoff is reset by a successful sync instead of a successful handshake. A server that accepts the handshake and then closes the session was reconnected to twice per second, it now backs off to every 30 s.
 
 ## [V1.0.0](https://github.com/bluecherry/bluecherry-linux/releases/tag/v1.0.0)
 

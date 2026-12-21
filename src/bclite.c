@@ -1331,7 +1331,9 @@ bool bluecherry_sync(bool blocking)
       _bluecherry_opdata.cur_message_id = 0;
       _bluecherry_opdata.last_acked_message_id = 0;
       _bluecherry_opdata.state = BLUECHERRY_STATE_CONNECTED_IDLE;
-      retry_interval_ms = 100;
+      /* The backoff is only reset by a successful exchange: a server that accepts the
+       * handshake but closes the session, e.g. for a device it does not accept, must
+       * not be reconnected to in a tight loop. */
     } else {
       return false;
     }
@@ -1382,6 +1384,7 @@ bool bluecherry_sync(bool blocking)
     } else {
       BC_LOGE("Could not sync payload with cloud");
       _bluecherry_opdata.state = BLUECHERRY_STATE_AWAIT_CONNECTION;
+      retry_interval_ms = (retry_interval_ms < 30000) ? retry_interval_ms * 2 : 30000;
       return false;
     }
   } else {
@@ -1389,12 +1392,14 @@ bool bluecherry_sync(bool blocking)
       if(!_bluecherry_coap_rxtx(NULL)) {
         BC_LOGE("Could not sync with cloud");
         _bluecherry_opdata.state = BLUECHERRY_STATE_AWAIT_CONNECTION;
+        retry_interval_ms = (retry_interval_ms < 30000) ? retry_interval_ms * 2 : 30000;
         return false;
       }
     } else {
       return true;
     }
   }
+  retry_interval_ms = 100;
 
   if(_bluecherry_opdata.in_buf_len < BLUECHERRY_COAP_HEADER_SIZE) {
     BC_LOGE("Received CoAP packet too small: %u", (unsigned)_bluecherry_opdata.in_buf_len);
