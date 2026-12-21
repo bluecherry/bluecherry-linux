@@ -24,6 +24,7 @@
 #include "bclite_tls.h"
 
 #include <stdio.h>
+#include <string.h>
 #include <inttypes.h>
 #include <unistd.h>
 #include <ifaddrs.h>
@@ -1098,8 +1099,72 @@ static bool _ztp_request_signed_certificate(void)
 
 #define BLUECHERRY_AUTO_SYNC_SEC 30
 
+/**
+ * @brief Read the device's label MAC address from the device tree.
+ *
+ * The label MAC is the one printed on the device and stored in its factory
+ * data. Devices declare it with the "label-mac-device" alias, pointing to
+ * the node of the network device that carries it, and the kernel publishes
+ * the address that device received as that node's "mac-address" property.
+ * OpenWrt's get_mac_label reads it the same way.
+ *
+ * @param mac Receives the 6 byte MAC address.
+ *
+ * @return true when the device tree names a label MAC.
+ */
+static bool _get_label_mac(uint8_t mac[6])
+{
+  char node[256] = { 0 };
+  FILE* f = fopen("/proc/device-tree/aliases/label-mac-device", "r");
+  if(f == NULL) {
+    return false;
+  }
+  size_t len = fread(node, 1, sizeof(node) - 1, f);
+  fclose(f);
+  /* A device tree string property includes its terminating NUL */
+  while(len > 0 && node[len - 1] == '\0') {
+    --len;
+  }
+  if(len == 0 || node[0] != '/' || memchr(node, '\0', len) != NULL) {
+    return false;
+  }
+  node[len] = '\0';
+
+  char path[320];
+  snprintf(path, sizeof(path), "/proc/device-tree%s/mac-address", node);
+  f = fopen(path, "rb");
+  if(f == NULL) {
+    return false;
+  }
+  uint8_t addr[7];
+  len = fread(addr, 1, sizeof(addr), f);
+  fclose(f);
+
+  static const uint8_t zero[6] = { 0 };
+  if(len != 6 || memcmp(addr, zero, 6) == 0 || (addr[0] & 0x01)) {
+    return false;
+  }
+  memcpy(mac, addr, 6);
+  return true;
+}
+
+/**
+ * @brief Get the MAC address that identifies this device during ZTP.
+ *
+ * This is the label MAC when the device tree names one, so that a device is
+ * registered with the address printed on it. Systems without one, such as
+ * a PC, use the first non-loopback network interface.
+ *
+ * @param mac Receives the 6 byte MAC address.
+ *
+ * @return true when a MAC address was found.
+ */
 static bool _get_mac(uint8_t mac[6])
 {
+  if(_get_label_mac(mac)) {
+    return true;
+  }
+
   struct ifaddrs* ifap;
   if(getifaddrs(&ifap) != 0) {
     return false;
@@ -1188,6 +1253,8 @@ bool bluecherry_init_ztp(bluecherry_ztp_bio_handler_t ztp_bio_handler,
       BC_LOGE("(ZTP) Could not read MAC address");
       return false;
     }
+    BC_LOGI("(ZTP) Identifying as MAC %02x:%02x:%02x:%02x:%02x:%02x",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
     if(!_bluecherry_setup_ssl()) {
       BC_LOGE("(ZTP) Could not setup TLS context");
