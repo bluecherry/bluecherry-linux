@@ -30,6 +30,37 @@ and compatible with high latency links.
 
 ### Add the dependency
 
+The library is built with CMake and needs a TLS library with DTLS 1.2 support. Two backends are
+available, selected with the `BCLITE_TLS_BACKEND` CMake option:
+
+| Backend             | `BCLITE_TLS_BACKEND` | Requirement                                      |
+|---------------------|----------------------|--------------------------------------------------|
+| OpenSSL (default)   | `openssl`            | OpenSSL 3.x built with DTLS                      |
+| mbedTLS             | `mbedtls`            | mbedTLS 3.6 or newer with `MBEDTLS_SSL_PROTO_DTLS` |
+
+```sh
+cmake -S . -B build                               # OpenSSL backend
+cmake -S . -B build -DBCLITE_TLS_BACKEND=mbedtls  # mbedTLS backend
+cmake --build build
+```
+
+Both backends store the device private key as unencrypted PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----`)
+and the device certificate as PEM, so a device provisioned with one backend keeps its identity
+after a firmware update that switches to the other backend.
+
+#### OpenWrt
+
+Copy `Makefile.openwrt` as `Makefile` into a package directory of your OpenWrt tree. It provides
+two variants of the library:
+
+ - `bluecherry-lite`: OpenSSL backend, depends on `+libopenssl` (which must be built with
+   `CONFIG_OPENSSL_WITH_DTLS=y`).
+ - `bluecherry-lite-mbedtls`: mbedTLS backend, depends on `+libmbedtls`. Use this on images
+   without OpenSSL, such as the default OpenWrt 25.12 images.
+
+Only one variant can be installed at a time. Applications should depend on the variant they want,
+e.g. `DEPENDS:=+bluecherry-lite-mbedtls`.
+
 
 ### Connect to the platform
 

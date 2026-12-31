@@ -30,9 +30,6 @@
 #include <errno.h>
 #include <time.h>
 #include <pthread.h>
-#include <openssl/ssl.h>
-#include <openssl/x509.h>
-#include <openssl/evp.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -321,6 +318,11 @@ typedef struct {
 } _bluecherry_queue_t;
 
 /**
+ * @brief The DTLS/crypto backend state, defined by the selected backend implementation.
+ */
+struct bluecherry_tls;
+
+/**
  * @brief The operational data used by the BlueCherry cloud connection.
  */
 typedef struct {
@@ -330,34 +332,9 @@ typedef struct {
   bluecherry_state state;
 
   /**
-   * @brief The OpenSSL connection handle.
+   * @brief The DTLS/crypto backend state (OpenSSL or mbedTLS), opaque to the library core.
    */
-  SSL* ssl;
-
-  /**
-   * @brief The OpenSSL context holding certificates and configuration.
-   */
-  SSL_CTX* ssl_ctx;
-
-  /**
-   * @brief The server CA certificate.
-   */
-  X509* cacert;
-
-  /**
-   * @brief The device certificate.
-   */
-  X509* devcert;
-
-  /**
-   * @brief The CSR object used during ZTP.
-   */
-  X509_REQ* ztp_csr_req;
-
-  /**
-   * @brief The device private key.
-   */
-  EVP_PKEY* devkey;
+  struct bluecherry_tls* tls;
 
   /**
    * @brief The device ZTP identification data.

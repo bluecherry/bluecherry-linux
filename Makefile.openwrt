@@ -37,11 +37,26 @@ include $(INCLUDE_DIR)/cmake.mk
 
 CMAKE_INSTALL:=1
 
-define Package/bluecherry-lite
+define Package/bluecherry-lite/default
 	SECTION:=libs
 	CATEGORY:=Libraries
 	TITLE:=BlueCherry Linux library
-	DEPENDS:=+libopenssl
+endef
+
+define Package/bluecherry-lite
+	$(Package/bluecherry-lite/default)
+	TITLE+= (OpenSSL)
+	DEPENDS:=+PACKAGE_bluecherry-lite:libopenssl
+	VARIANT:=openssl
+	DEFAULT_VARIANT:=1
+endef
+
+define Package/bluecherry-lite-mbedtls
+	$(Package/bluecherry-lite/default)
+	TITLE+= (mbedTLS)
+	DEPENDS:=+PACKAGE_bluecherry-lite-mbedtls:libmbedtls
+	CONFLICTS:=bluecherry-lite
+	VARIANT:=mbedtls
 endef
 
 define Package/bluecherry-lite/description
@@ -50,9 +65,22 @@ define Package/bluecherry-lite/description
 	NOTE: libopenssl must be built with DTLS support (CONFIG_OPENSSL_WITH_DTLS=y).
 endef
 
+define Package/bluecherry-lite-mbedtls/description
+	The BlueCherry linux library implements the BlueCherry lite zero-touch
+	provisioning and communication protocol implementation.
+	This variant uses mbedTLS (3.6 or newer, with DTLS support) instead of
+	OpenSSL. Device keys and certificates are interchangeable with the
+	OpenSSL variant.
+endef
+
+CMAKE_OPTIONS += -DBCLITE_TLS_BACKEND=$(BUILD_VARIANT)
+
 define Package/bluecherry-lite/install
 	$(INSTALL_DIR) $(1)/usr/lib
 	$(CP) $(PKG_INSTALL_DIR)/usr/lib/libbluecherry-lite.so* $(1)/usr/lib/
 endef
 
+Package/bluecherry-lite-mbedtls/install = $(Package/bluecherry-lite/install)
+
 $(eval $(call BuildPackage,bluecherry-lite))
+$(eval $(call BuildPackage,bluecherry-lite-mbedtls))
